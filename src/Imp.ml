@@ -48,7 +48,6 @@ module Value =
     | Dyn      -> true
     | Int   _  -> false
     | Sexp (_, vs) | Array vs -> Array.exists dyn vs
-    
        
     let rec join v1 v2 =
       match v1, v2 with
@@ -345,13 +344,15 @@ module Expr =
         with
           State.Undefined_variable _ -> (Value.Dyn, Var x)
        )
+    
     | Const x as expr -> (Value.Int x, expr)
+    
     | Binop (op, x, y) ->
        let (xv', x'), (yv', y') = spec state x, spec state y in
        (match xv', yv' with
         | Value.Int xv, Value.Int yv ->
-           let v = evalBinop xv' yv' op) in
-           (v, Const !? v) 
+           let v = evalBinop xv' yv' op in
+           (v, Const (Value.(!?) v)) 
         | _, _ -> (Value.Dyn, Binop (op, x', y'))
        )
 
@@ -359,18 +360,30 @@ module Expr =
        let esv, ese = Array.split @@ Array.map (spec state) es in     
        Value.Array esv, Array ese
     
-    | Sexp (t, es) -> Sexp (t, Array.map (spec state) es)
+    | Sexp (t, es) ->
+       let esv, ese = Array.split @@ Array.map (spec state) es in
+       Value.Sexp (t, esv), Sexp (t, ese)
+    
     | Length e ->
        (match spec state e with
-        | Array es | Sexp (_, es) -> Const (Array.length es)       
-        | e'       -> Length e'        
+        | Value.Array es, _ | Value.Sexp (_, es), _ ->
+           let len = Array.length es in
+           Value.Int len, Const len
+        
+        | _, e' -> Value.Dyn, Length e'        
        )
+    
     | Elem (a, i) ->
        (match spec state a, spec state i with
-        | Array es, Const i -> es.(i)
-        | a', i'            -> Elem (a', i')
+        | (Value.Array es, ee), (Value.Int i, ie) ->
+           es.(i), (match ee, ie with
+                    | Array ee, Const i -> ee.(i)
+                    | _, _ -> Elem (ee, ie)
+                   )
+        | (_, a'), (_, i') -> Value.Dyn, Elem (a', i')
        )
-    | Subst (a, ivs) ->
+    
+    | Subst (a, ivs) -> 
        (match spec state a, List.map (fun (i, v) -> spec state i, spec state v) ivs with
         | Array a', ivs' ->
            let prefix, suffix, _ =
@@ -504,8 +517,9 @@ module Stmt =
       | Skip        -> (Skip, state)
       | Assn (x, e) ->
          let v, e' = Expr.spec state e in
-         Assn (x, e'), State.set state x v
-    
+         (if Value.dyn v then Assn (x, e') else Skip), State.set state x v
+
+    (*
          (match e' with
           | Expr.Const ve -> (Skip, State.set state x (Value.int ve))
           | Expr.Array es ->
@@ -533,7 +547,8 @@ module Stmt =
              then (Assn (x, x'), State.set state x v)
              else (Skip        , State.set state x v)
           | _ -> (Assn (x, e'), State.unset state x)
-         )  
+         )
+     *)
       | Seq (s1, s2) ->
          (match spec state s1 with
           | (Skip, state') -> spec state' s2
@@ -545,9 +560,9 @@ module Stmt =
          ) 
       | If (c, t, e) ->
          (match Expr.spec state c with
-          | Expr.Const cv when cv != 0 -> spec state t
-          | Expr.Const _               -> spec state e
-          | c' ->
+          | Value.Int cv, _ when cv != 0 -> spec state t
+          | Value.Int _ , _              -> spec state e
+          | v, c' ->
              let t', state'  = spec state t in
              let e', state'' = spec state e in
              let joined      = State.join state' state'' in
@@ -557,8 +572,8 @@ module Stmt =
          ) 
       | While (c, s) as w ->
          (match Expr.spec state c with
-          | Expr.Const cv when cv != 0 -> spec state (Seq (s, w)) 
-          | Expr.Const cv              -> (Skip, state)
+          | Value.Int cv, _ when cv != 0 -> spec state (Seq (s, w)) 
+          | Value.Int cv, _              -> (Skip, state)
           | _ ->
              let _ , state'   = spec state s                     in
              let _ , state''  = spec (State.join state state') s in
@@ -566,7 +581,7 @@ module Stmt =
              let s', state''' = spec state'' s                   in
              residualizeBefore
                (State.diff state state'')
-               (While (Expr.spec state'' c, residualizeAfter (State.diff state''' state'') s')),
+               (While (snd @@ Expr.spec state'' c, residualizeAfter (State.diff state''' state'') s')),
              state''
          ) 
       | Do (s, c) -> spec state (Seq (s, While (c, s)))
