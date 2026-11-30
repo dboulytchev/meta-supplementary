@@ -107,73 +107,111 @@ module Value =
 module State =
   struct
     
-    module M = Map.Make (String)
-      
-    type t = Value.t M.t
-
-    let equals st1 st2 =
-      let bs1 = M.bindings st1 in
-      let bs2 = M.bindings st2 in
-      (List.length bs1 = List.length bs2) &&
-      (List.for_all
-         (fun x -> x)  
-         (List.map (fun (x, y) -> 0 = Stdlib.compare x y) (List.combine bs1 bs2))
-      )
-    
-    let toPrintable s = List.map (fun (name, v) -> name, Value.toPrintable v)(M.bindings s)
-  
-    let empty              = M.empty
-    let set   m name value = M.add name value m
-    let unset m name       = M.remove name m
-    
-    let peep state x =
-      match M.find_opt x state with
-      | Some v -> Printf.printf "%s=%s\n" x (show(Value.Printable.t) @@ Value.toPrintable v)
-      | None   -> Printf.printf "%s undefined\n" x
-    
-    let diff st st' =
-      List.fold_left
-        (fun diffed (x, w) ->
-          match M.find_opt x st' with
-          | None                    -> M.add x w diffed
-          | Some v when Value.dyn v -> M.add x w diffed
-          | _                       -> diffed
-        )
-        M.empty
-        (M.bindings st)
-    
-    let join st st' =
-      List.fold_left
-        (fun joined (x, v) ->
-          match M.find_opt x st' with
-          | Some w -> M.add x (Value.join v w) joined
-          | _ -> joined
-        )
-        M.empty
-        (M.bindings st)
-    
     exception Undefined_variable of string
     
-    let get m name =
-      match M.find_opt name m with
-      | Some x -> x
-      | None   -> raise (Undefined_variable name)
-    
-    let dynamic m name =
-      match M.find_opt name m with
-      | None 
-      | Some Value.Dyn -> true
-      | Some _         -> false
+    module M = Map.Make (String)
+      
+    type t = Value.t M.t list
 
+    let equals st1 st2 =
+      let id x = x in
+      let equals st1 st2 =
+        let bs1 = M.bindings st1 in
+        let bs2 = M.bindings st2 in
+        (List.length bs1 = List.length bs2) &&
+        (List.for_all
+           id
+           (List.map (fun (x, y) -> 0 = Stdlib.compare x y) (List.combine bs1 bs2))
+        )
+      in
+      (List.length st1 = List.length st2) &&
+      (List.for_all
+         id
+         (List.map (fun (x, y) -> equals x y) (List.combine st1 st2))
+      )
+    
+    let toPrintable s = List.map (fun s -> List.map (fun (name, v) -> name, Value.toPrintable v) (M.bindings s)) s
+  
+    let empty = [M.empty]
+    let rec set st name value =
+      match st with
+      | [m]           -> [M.add name value m]
+      | top :: others ->
+         (match M.find_opt name top with
+          | Some _ -> (M.add name value top) :: others
+          | None   -> top :: (set others name value)
+         )
+    
+    let rec get st name =
+      match st with
+      | [] -> raise (Undefined_variable name)
+      | top :: others ->
+         (match M.find_opt name top with
+          | Some x -> x
+          | None   -> get others name
+         )
+    
+    let peep state x =
+      try Printf.printf "%s=%s\n" x (show(Value.Printable.t) @@ Value.toPrintable @@ get state x) with
+      | Undefined_variable _ -> Printf.printf "%s undefined\n" x
+
+    let diff st1 st2 =
+      if List.length st1 <> List.length st2
+      then invalid_arg "diff: telescopes have different depths"
+      else 
+        let diff st st' =
+          List.fold_left
+            (fun diffed (x, w) ->
+              match M.find_opt x st' with
+              | None                    -> M.add x w diffed
+              | Some v when Value.dyn v -> M.add x w diffed
+              | _                       -> diffed
+            )
+            M.empty
+            (M.bindings st)
+        in
+        List.map (fun (st1, st2) -> diff st1 st2) @@ List.combine st1 st2
+      
+    let join st1 st2 =
+      if List.length st1 <> List.length st2
+      then invalid_arg "join: telescopes have different depths"
+      else
+        let join st st' =
+          List.fold_left
+            (fun joined (x, v) ->
+              match M.find_opt x st' with
+              | Some w -> M.add x (Value.join v w) joined
+              | _ -> joined
+            )
+            M.empty
+            (M.bindings st)
+        in
+        List.map (fun (st1, st2) -> join st1 st2) (List.combine st1 st2)
+    
     let residualize r z state =
+      let visible =
+        List.fold_left
+          (fun acc m ->
+            List.fold_left
+              (fun acc (name, value) ->
+                match M.find_opt name acc with
+                | Some _ -> acc
+                | None   -> M.add name value acc
+              )
+              acc
+              (M.bindings m)
+          )
+          M.empty
+          state
+      in      
       List.fold_left
         (fun acc (x, v) -> r acc x v)
         z
-        (M.bindings state)
+        (M.bindings visible)
     
     module Printable =
       struct
-        @type t = (string * Value.Printable.t) list with show
+        @type t = (string * Value.Printable.t) list list with show
       end
 
     let parse s =
@@ -309,35 +347,6 @@ module Expr =
     | Subst (a, ivs)  -> Value.subst (eval state a) (List.map (fun (i, v) -> eval state i, eval state v) ivs)
     | Array es        -> Value.Array (Array.map (eval state) es)
     | Sexp (t, es)    -> Value.Sexp (t, Array.map (eval state) es)
-    
-    let rec eval' expr =
-      match expr with
-      | Var   x -> fun state -> State.get state x
-      | Const x -> fun state -> Value.Int x
-    
-      | Binop (op, x, y) ->
-         let xs = eval' x in
-         let ys = eval' y in
-         fun state -> evalBinop (xs state) (ys state) op
-    
-      | Length a -> 
-         let sa = eval' a in
-         fun state -> Value.length @@ sa state
-    
-      | Elem (a, i) ->
-         let sa = eval' a in
-         let si = eval' i in
-         fun state -> Value.elem  (sa state) (si state)
-    
-      | Subst (a, ivs) ->
-         let sa   = eval' a in
-         let sivs = List.map (fun (i, v) -> eval' i, eval' v) ivs in
-         fun state ->
-         Value.subst (sa state) (List.map (fun (si, sv) -> si state, sv state) sivs)
-    
-      | Array es ->
-         let ses = Array.map (fun e -> eval' e) es in
-         fun state -> Value.Array (Array.map (fun se -> se state) ses)
 
     let rec residualizeValue base = function
     | Value.Dyn      -> base
@@ -447,16 +456,40 @@ module Expr =
        (v, Subst (ae, eivs))
   end
 
+module Pattern =
+  struct
+
+    @type t =
+    | Wildcard
+    | Const of int
+    | Array of t list
+    | Sexp  of string * t list
+    | Bind  of string * t
+    with show
+
+    let rec pretty patt =
+      let open Formeat in
+      match patt with
+      | Wildcard     -> string "_"
+      | Const n      -> string @@ string_of_int n
+      | Array ps     -> sqbr @@ list @@ List.map pretty ps
+      | Sexp (t, []) -> string t
+      | Sexp (t, ps) -> seq [string t; space; rbr @@ list @@ List.map pretty ps]
+      | Bind (x, p)  -> seq [string x; string "@"; pretty p]
+    
+  end
+
 module Stmt =
   struct
 
     @type t =
-    | Assn  of string * Expr.t
-    | Seq   of t * t
+    | Assn   of string * Expr.t
+    | Seq    of t * t
     | Skip
-    | If    of Expr.t * t * t
-    | While of Expr.t * t
-    | Do    of t * Expr.t
+    | If     of Expr.t * t * t
+    | While  of Expr.t * t
+    | Do     of t * Expr.t
+    | Switch of Expr.t * (Pattern.t * t) list
     with show
 
     let rec pretty stmt =
@@ -491,6 +524,19 @@ module Stmt =
            string "do " |> space |> pretty b |> space |>
            string "while " |> rbr (Expr.pretty c)
          )
+      | Switch (s, brs) ->
+         hovbox (
+          string "switch " |> (rbr @@ Expr.pretty s) |> space |>
+          vbox (
+            string "(" |> space |>
+            (seq @@ List.map prettyBranch brs)
+          ) |> nl |> string "}"
+           )
+    and prettyBranch (p, br) =
+      let open Formeat in
+      hovbox (
+        string "case " |> (Pattern.pretty p) |> string " -> " |> pretty br
+      )
     
     let rec eval state =
       let open Value in
@@ -504,35 +550,6 @@ module Stmt =
          then state
          else eval (eval state b) w                 
       | Do (b, c) as w -> eval state (Seq (b, While (c, b)))      
-    
-    let rec eval' stmt =
-      let open Value in
-      match stmt with
-      | Assn (x, e) ->
-         let se = Expr.eval' e in
-         fun state -> State.set state x (se state)
-      | Seq (l, r) ->
-         let sr = eval' r in
-         let sl = eval' l in
-         fun state -> sr (sl state) 
-      | Skip -> fun state -> state
-      | If (c, t, e) ->
-         let sc = Expr.eval' c in
-         let st = eval' t      in
-         let se = eval' e      in
-         fun state -> (if !?(sc state) <> 0 then st else se) state
-      | While (c, b) as w ->
-         let sc   = Expr.eval' c             in
-         let sb   = eval' b                  in
-         let knot = Stdlib.ref (fun state -> state) in
-         knot := (fun state ->
-                    if !?(sc state) = 0
-                    then state
-                    else !knot (sb state));
-         !knot
-      | Do (b, c) as w ->
-         let ss = eval' (Seq (b, While (c, b))) in
-         fun state -> ss state      
     
     let residualizeAfter state stmt =
       State.residualize
@@ -601,32 +618,6 @@ module Stmt =
       inner state
     
   end
-
-module GE_exp =
-  struct
-
-    
-    let make k =
-      let open Expr in
-      let open Stmt in
-      let rec inner acc k =
-         if k > 0
-         then
-           inner 
-             (acc @
-             (if k mod 2 == 1
-                then [Assn ("d", Binop ("*", Var "d", Var "n"))]
-                else []
-             ) @
-             [Assn ("n", Binop ("*", Var "n", Var "n"))]) (k/2)
-         else acc
-      in
-      List.fold_right (fun e acc -> Seq (e, acc)) (inner [Assn ("d", Const 1)] k) Skip
-
-
-                      (*let _ = Printf.printf "%s" (Formeat.to_string (Stmt.pretty (make 5))) *)
-  end
-
   
 module Parser =
   struct
@@ -672,6 +663,15 @@ module Parser =
                       ) s
       in  
       Util.expr (fun x -> x) ops postfix s
+
+    let rec pattern s =
+      ostap (
+        "_"                                            {Pattern.Wildcard}
+      | n:DECIMAL                                      {Pattern.Const n }
+      | "[" ps:!(Util.list0)[pattern] "]"              {Pattern.Array ps}
+      | t:UIDENT ps:(-"(" !(Util.list)[pattern] -")")? {Pattern.Sexp (t, match ps with Some ps -> ps | None -> [])}
+      | x:LIDENT "@" p:pattern                         {Pattern.Bind (x, p)}
+      ) s
     
     let rec stmt s =
       let ostap (
@@ -685,7 +685,10 @@ module Parser =
             Stmt.Seq (i, Stmt.While (c, Stmt.Seq (b, s)))
           }
         | %"if" s:ifPart {s}      
-        | -"{" seq -"}" -";"?;
+        | -"{" seq -"}" -";"?
+        | %"switch" "(" s:expression ")" "{"
+             brs:(pattern -"->" stmt)+ 
+          "}" {Stmt.Switch (s, brs)};
         ifPart: "(" c:expression ")" t:stmt e:elsePart? {
           Stmt.If (c, t, match e with None -> Stmt.Skip | Some s -> s)
         };
@@ -705,7 +708,7 @@ module Parser =
         (object (self: 'self)
            inherit Matcher.t s
            inherit Util.Lexers.decimal s
-           inherit Util.Lexers.lident ["if"; "else"; "elif"; "while"; "do"; "for"; "skip"; "with"; "length"] s
+           inherit Util.Lexers.lident ["if"; "else"; "elif"; "while"; "do"; "for"; "skip"; "with"; "length"; "switch"; "case"] s
            inherit Util.Lexers.uident [] s
            inherit Util.Lexers.skip [
                        Matcher.Skip.whitespaces " \t\n\r";
