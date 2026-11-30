@@ -5,10 +5,10 @@ module Value =
   struct
     
     @type t =
-    | Int   of int
-    | Array of t array
-    | Sexp  of string * t array
-    | Dyn
+    | Int      of int
+    | Array    of t array
+    | Sexp     of string * t array
+    | Dyn    
     with show
 
     let toPrintable v =
@@ -48,7 +48,7 @@ module Value =
     | Dyn      -> true
     | Int   _  -> false
     | Sexp (_, vs) | Array vs -> Array.exists dyn vs
-       
+
     let rec join v1 v2 =
       match v1, v2 with
       | Int x , Int y when x = y ->
@@ -110,6 +110,15 @@ module State =
     module M = Map.Make (String)
       
     type t = Value.t M.t
+
+    let equals st1 st2 =
+      let bs1 = M.bindings st1 in
+      let bs2 = M.bindings st2 in
+      (List.length bs1 = List.length bs2) &&
+      (List.for_all
+         (fun x -> x)  
+         (List.map (fun (x, y) -> 0 = Stdlib.compare x y) (List.combine bs1 bs2))
+      )
     
     let toPrintable s = List.map (fun (name, v) -> name, Value.toPrintable v)(M.bindings s)
   
@@ -152,7 +161,7 @@ module State =
     
     let dynamic m name =
       match M.find_opt name m with
-      | None           -> true
+      | None 
       | Some Value.Dyn -> true
       | Some _         -> false
 
@@ -331,10 +340,10 @@ module Expr =
          fun state -> Value.Array (Array.map (fun se -> se state) ses)
 
     let rec residualizeValue base = function
-      | Value.Dyn      -> base
-      | Value.Array vs -> Array (Array.mapi (fun i v -> residualizeValue (Elem (base, Const i)) v) vs)
-      | Value.Sexp (t, vs) -> Sexp (t,  Array.mapi (fun i v -> residualizeValue (Elem (base, Const i)) v) vs)
-      | Value.Int   n  -> Const n
+    | Value.Dyn      -> base
+    | Value.Array vs -> Array (Array.mapi (fun i v -> residualizeValue (Elem (base, Const i)) v) vs)
+    | Value.Sexp (t, vs) -> Sexp (t,  Array.mapi (fun i v -> residualizeValue (Elem (base, Const i)) v) vs)
+    | Value.Int   n  -> Const n
 
     let rec spec state = function
     | Var x as expr -> 
@@ -363,14 +372,14 @@ module Expr =
     | Sexp (t, es) ->
        let esv, ese = Array.split @@ Array.map (spec state) es in
        Value.Sexp (t, esv), Sexp (t, ese)
-    
+
     | Length e ->
-       (match spec state e with
-        | Value.Array es, _ | Value.Sexp (_, es), _ ->
+       let ev, ee = spec state e in
+       (match ev with
+        | Value.Array es | Value.Sexp (_, es) ->
            let len = Array.length es in
-           Value.Int len, Const len
-        
-        | _, e' -> Value.Dyn, Length e'        
+           Value.Int len, Const len        
+        | _ -> Value.Dyn, Length ee        
        )
     
     | Elem (a, i) ->
@@ -383,32 +392,59 @@ module Expr =
         | (_, a'), (_, i') -> Value.Dyn, Elem (a', i')
        )
     
-    | Subst (a, ivs) -> 
-       (match spec state a, List.map (fun (i, v) -> spec state i, spec state v) ivs with
-        | Array a', ivs' ->
-           let prefix, suffix, _ =
-             List.fold_left
-               (fun (prefix, suffix, toSuffix) (i, v) ->
-                 if toSuffix
-                 then prefix, (i, v)::suffix, toSuffix
-                 else
-                   match i with
-                   | Const i -> (i, v) :: prefix, suffix, toSuffix
-                   | _       -> prefix, (i, v)::suffix  , true
-               )
-               ([], [], false)
-               ivs'
-           in
-           let prefix, suffix = List.rev prefix, List.rev suffix in
-           let copy = Array.copy a' in
-           List.iter (fun (j, v) -> copy.(j) <- v) prefix;
-           (match suffix with
-            | [] -> Array copy
-            | _  -> Subst (Array copy, suffix)
+    | Subst (a, ivs) ->
+       let av  , ae   = spec state a in
+       let vivs, eivs =
+         List.split @@
+         List.map
+           (fun (i, v) ->
+             let iv, ie = spec state i in
+             let vv, ve = spec state v in
+             (iv, vv), (ie, ve)
            )
-        | a', ivs' -> Subst (a', ivs')
-       )
-    
+           ivs
+       in
+       let v =
+         match av with
+         | Value.Array vec ->
+            List.fold_left
+              (fun acc (i, v) ->
+                  match i with
+                  | Value.Int n ->
+                     (match acc with
+                      | Value.Array a -> a.(n) <- v; acc
+                      | _             -> Value.Dyn
+                     )
+                  | _ ->
+                     (match acc with
+                      | Value.Array a -> Value.Array (Array.init (Array.length a) (fun _ -> Value.Dyn))
+                      | _             -> Value.Dyn
+                     )
+              )
+              av
+              vivs
+            
+         | Value.Sexp (t, vec) ->
+            List.fold_left
+              (fun acc (i, v) ->
+                  match i with
+                  | Value.Int n ->
+                     (match acc with
+                      | Value.Sexp (_, a) -> a.(n) <- v; acc
+                      | _                 -> Value.Dyn
+                     )
+                  | _ ->
+                     (match acc with
+                      | Value.Sexp (t, a) -> Value.Sexp (t, Array.init (Array.length a) (fun _ -> Value.Dyn))
+                      | _                 -> Value.Dyn
+                     )
+              )
+              av
+              vivs
+                     
+         | _ -> Value.Dyn
+       in 
+       (v, Subst (ae, eivs))
   end
 
 module Stmt =
@@ -511,44 +547,13 @@ module Stmt =
       match residualizeAfter state Skip with
       | Skip -> stmt
       | s    -> Seq (s, stmt)
-    
+
     let rec spec state =
       function
       | Skip        -> (Skip, state)
       | Assn (x, e) ->
          let v, e' = Expr.spec state e in
          (if Value.dyn v then Assn (x, e') else Skip), State.set state x v
-
-    (*
-         (match e' with
-          | Expr.Const ve -> (Skip, State.set state x (Value.int ve))
-          | Expr.Array es ->
-             let rec toValue base es =
-               let _, subst, values =
-                 Array.fold_left
-                   (fun (i, subst, values) ->
-                      function
-                      | Expr.Const n  -> (i+1, (Expr.Const i, Expr.Const n)::subst, (Value.Int n)::values)
-                      | Expr.Array es ->
-                         let base', values' =
-                           toValue (Expr.Elem (base, Expr.Const i)) es
-                         in
-                         (i+1, (Expr.Const i, base')::subst, (Value.Array (Array.of_list values')) :: values)
-                      | b -> (i+1, (Expr.Const i, b)::subst, Value.Dyn::values)
-                   ) (0, [], []) es
-               in
-               match subst with
-               | [] -> base, List.rev values
-               | _  -> Expr.Subst (base, List.rev subst), List.rev values
-             in
-             let x', es' = toValue (Var x) es in
-             let v       = Value.Array (Array.of_list es') in
-             if Value.dyn v
-             then (Assn (x, x'), State.set state x v)
-             else (Skip        , State.set state x v)
-          | _ -> (Assn (x, e'), State.unset state x)
-         )
-     *)
       | Seq (s1, s2) ->
          (match spec state s1 with
           | (Skip, state') -> spec state' s2
@@ -559,33 +564,42 @@ module Stmt =
              )
          ) 
       | If (c, t, e) ->
-         (match Expr.spec state c with
-          | Value.Int cv, _ when cv != 0 -> spec state t
-          | Value.Int _ , _              -> spec state e
-          | v, c' ->
+         let cv, ce = Expr.spec state c in
+         (match cv with
+          | Value.Int v when v != 0 -> spec state t
+          | Value.Int _             -> spec state e
+          | _ ->
              let t', state'  = spec state t in
              let e', state'' = spec state e in
              let joined      = State.join state' state'' in
-             If (c', residualizeAfter (State.diff state'  joined) t',
+             If (ce, residualizeAfter (State.diff state'  joined) t',
                      residualizeAfter (State.diff state'' joined) e'),
              joined
          ) 
       | While (c, s) as w ->
-         (match Expr.spec state c with
-          | Value.Int cv, _ when cv != 0 -> spec state (Seq (s, w)) 
-          | Value.Int cv, _              -> (Skip, state)
+         let cv, ce = Expr.spec state c in
+         (match cv with
+          | Value.Int v when v != 0 -> spec state (Seq (s, w)) 
+          | Value.Int _             -> (Skip, state)
           | _ ->
-             let _ , state'   = spec state s                     in
-             let _ , state''  = spec (State.join state state') s in
-             let state''      = State.join state state''         in
-             let s', state''' = spec state'' s                   in
+             let state'      = fix s state        in
+             let _, ce       = Expr.spec state' c in
+             let s', state'' = spec state' s      in
              residualizeBefore
-               (State.diff state state'')
-               (While (snd @@ Expr.spec state'' c, residualizeAfter (State.diff state''' state'') s')),
-             state''
+               (State.diff state state')
+               (While (ce, residualizeAfter (State.diff state'' state') s')),
+             state'
          ) 
       | Do (s, c) -> spec state (Seq (s, While (c, s)))
-     
+    and fix stmt state =
+      let rec inner state =
+        let state' = State.join state (snd @@ spec state stmt) in
+        if State.equals state' state
+        then state
+        else inner state'
+      in
+      inner state
+    
   end
 
 module GE_exp =
