@@ -8,7 +8,7 @@ module Value =
     | Int      of int
     | Array    of t array
     | Sexp     of string * t array
-    | Dyn    
+    | Dyn
     with show
 
     let toPrintable v =
@@ -26,6 +26,14 @@ module Value =
       and inner = function
       | Int   n -> put @@ string_of_int n
       | Array a -> put "["; putA a; put "]"
+      | Sexp ("nil", [||]) -> put "{}"
+      | Sexp ("cons", [|h; t|]) ->
+         let rec fringe = function
+         | Sexp ("nil", _) -> put "}"
+         | Sexp ("cons", [|h; t|]) ->
+            put ", "; inner h; fringe t
+         in
+         put "{"; inner h; fringe t 
       | Sexp (tag, args) ->
          if Array.length args = 0
          then put tag
@@ -97,6 +105,9 @@ module Value =
       parse:
         n:DECIMAL                                {Int n}
       | "[" vs:!(Util.list0)[parse]          "]" {Array (Array.of_list vs)}
+      | "{" vs:!(Util.list0)[parse]          "}" {
+           List.fold_right (fun elem acc -> Sexp ("cons", [|elem; acc|])) vs (Sexp ("nil", [||]))
+      } 
       | t:UIDENT args:(-"(" !(Util.list)[parse] -")")?
                      {Sexp (t, match args with None -> [||] | Some vs -> Array.of_list vs)}
       | "?"                                      {Dyn} 
@@ -240,14 +251,15 @@ module Expr =
   struct
   
     @type t =
-      | Var    of string
-      | Const  of int    
-      | Binop  of string * t * t
-      | Array  of t array
-      | Elem   of t * t
-      | Length of t
-      | Subst  of t * (t * t) list
-      | Sexp   of string * t array
+    | Var    of string
+    | Const  of int    
+    | Binop  of string * t * t
+    | Array  of t array
+    | Elem   of t * t
+    | Length of t
+    | Subst  of t * (t * t) list
+    | Sexp   of string * t array
+    | Call   of string * t list
     with show
     
     @type assoc = No | Left | Right with show
@@ -316,7 +328,9 @@ module Expr =
                                                 string "with";
                                                 space;
                                                 list @@ List.map (fun (i, v) -> listBy space [pretty top i; string "="; pretty top v]) ivs
-                                               ]) 
+                             ])
+      | Call (f, args) ->
+         hovbox (string f |> space |> rbr (list (List.map (pretty top) args)))
       in
       pretty top expr
     
@@ -340,17 +354,24 @@ module Expr =
       | "/"  -> int @@ xv / yv
       | "%"  -> int @@ xv mod yv
     
-    let rec eval state = function
-    | Var   x -> State.get state x
-    | Const x -> Value.Int x
-    | Binop (op, x, y) ->
-       evalBinop (eval state x) (eval state y) op
-    | Length a        -> Value.length @@ eval state a
-    | Elem  (a, i)    -> Value.elem  (eval state a) (eval state i)
-    | Subst (a, ivs)  -> Value.subst (eval state a) (List.map (fun (i, v) -> eval state i, eval state v) ivs)
-    | Array es        -> Value.Array (Array.map (eval state) es)
-    | Sexp (t, es)    -> Value.Sexp (t, Array.map (eval state) es)
-
+    let eval env state expr =
+      let rec eval state = function
+      | Var   x -> State.get state x
+      | Const x -> Value.Int x
+      | Binop (op, x, y) -> evalBinop (eval state x) (eval state y) op
+      | Length a         -> Value.length @@ eval state a
+      | Elem  (a, i)     -> Value.elem  (eval state a) (eval state i)
+      | Subst (a, ivs)   -> Value.subst (eval state a) (List.map (fun (i, v) -> eval state i, eval state v) ivs)
+      | Array es         -> Value.Array (Array.map (eval state) es)
+      | Sexp (t, es)     -> Value.Sexp (t, Array.map (eval state) es)
+      | Call (f, args)   ->
+         (match env f with
+          | Some f -> f state (List.map (eval state) args)
+          | None   -> invalid_arg (Printf.sprintf "called %s is not a function" f)
+         )
+      in
+      eval state expr
+    
     let rec residualizeValue base = function
     | Value.Dyn      -> base
     | Value.Array vs -> Array (Array.mapi (fun i v -> residualizeValue (Elem (base, Const i)) v) vs)
@@ -508,6 +529,8 @@ module Stmt =
     | While  of Expr.t * t
     | Do     of t * Expr.t
     | Switch of Expr.t * (Pattern.t * t) list
+    | Scope  of (string * string list * t) list * t
+    | Return of Expr.t option
     with show
 
     let rec pretty stmt =
@@ -531,7 +554,11 @@ module Stmt =
            string "if " |> (rbr @@ Expr.pretty c) |> space |>
            cvbr (pretty t) |> space |>
            string "else " |> cvbr (pretty e)  
-         )
+           )
+      | Return None ->
+         string "return;"
+      | Return (Some e) ->
+         hovbox (string "return" |> space |> Expr.pretty e |> string ";")
       | While (c, b) ->
          hovbox (
            string "while " |> (rbr @@ Expr.pretty c) |> space |>
@@ -557,32 +584,72 @@ module Stmt =
       )
 
     exception Match_success of State.t
+    exception DoReturn      of Value.t option
     
-    let rec eval state =
-      let open Value in
-      function
-      | Assn (x, e)  -> State.set state x (Expr.eval state e)
-      | Seq  (l, r)  -> eval (eval state l) r
-      | Skip         -> state
-      | If (c, t, e) -> eval state (if !?(Expr.eval state c) <> 0 then t else e)
-      | While (c, b) as w ->
-         if !?(Expr.eval state c) = 0
-         then state
-         else eval (eval state b) w                 
-      | Do (b, c) as w -> eval state (Seq (b, While (c, b)))
-      | Switch (s, bs) ->
-         let v = Expr.eval state s in
-         (try
-            ignore @@
-            List.fold_left
-              (fun state (p, b) ->
-                match Pattern.matchValue State.empty v p with
-                | Some scope -> raise (Match_success (State.leaveScope @@ eval (State.enterScope scope state) b))
-                | None       -> state
-              ) state bs;
-            invalid_arg (Printf.sprintf "match failure on %s" (show(Value.Printable.t) @@ Value.toPrintable v))
-          with Match_success state -> state
-         )
+    let emptyEnv _ = None
+    
+    let eval state stmt =
+      let rec eval env state =
+        let open Value in
+        function
+        | Assn (x, e)  -> State.set state x (Expr.eval env state e)
+        | Seq  (l, r)  -> eval env (eval env state l) r
+        | Skip         -> state
+        | If (c, t, e) -> eval env state (if !?(Expr.eval env state c) <> 0 then t else e)
+        | While (c, b) as w ->
+           if !?(Expr.eval env state c) = 0
+           then state
+           else eval env (eval env state b) w                 
+        | Do (b, c) as w -> eval env state (Seq (b, While (c, b)))
+        | Return None     -> raise (DoReturn None)
+        | Return (Some e) -> raise (DoReturn (Some (Expr.eval env state e)))
+        | Scope (fs, b) ->
+           let env' = Stdlib.ref (fun _ -> None) in
+           env' :=
+             List.fold_left
+               (fun acc (name, args, body) ->
+                 (fun f ->
+                    if f = name
+                    then
+                      Some
+                      (fun state fargs ->
+                        if List.length fargs <> List.length args
+                        then invalid_arg (Printf.sprintf "function %s expects %d arguments but %d specified" name (List.length args) (List.length fargs))
+                        else
+                          let state' =
+                            List.fold_left
+                              (fun scope (name, v) -> State.set scope name v)
+                              State.empty
+                              (List.combine args fargs)
+                          in
+                          try 
+                            ignore (eval !env' state' body);
+                            Value.Int 0
+                          with
+                          | DoReturn None     -> Value.Int 0
+                          | DoReturn (Some v) -> v
+                      )
+                    else acc f
+                 )               
+               )
+               env
+               fs;
+           eval !env' state b
+        | Switch (s, bs) ->
+           let v = Expr.eval env state s in
+           (try
+              ignore @@
+                List.fold_left
+                  (fun state (p, b) ->
+                    match Pattern.matchValue State.empty v p with
+                    | Some scope -> raise (Match_success (State.leaveScope @@ eval env (State.enterScope scope state) b))
+                    | None -> state
+                  ) state bs;
+              invalid_arg (Printf.sprintf "match failure on %s" (show(Value.Printable.t) @@ Value.toPrintable v))
+            with Match_success state -> state
+           )
+      in
+      eval emptyEnv state stmt
     
     let residualizeAfter state stmt =
       State.residualize
@@ -662,13 +729,18 @@ module Parser =
         )
       
     let rec expression s =
-      let binop op x y = Expr.Binop (op, x, y) in
+      let binop op x y =
+        match op with
+        | ":" -> Expr.Sexp  ("cons", [|x; y|]) 
+        | _   -> Expr.Binop (op, x, y)
+      in
       let ops = Array.map
                   (fun (assoc, list) ->
                     assoc,           
                     List.map (fun op -> ostap ($(op)), binop op) list
                   )
                   [|
+                    `Righta, [":"];
                     `Lefta , ["!!"]; 
                     `Lefta , ["&&"];
                     `Nona  , ["=="; "!="; "<="; "<"; ">="; ">"];
@@ -685,9 +757,16 @@ module Parser =
                             }
                           ) s     
       and primary s = ostap (
-                          x:LIDENT                                                                          {Expr.Var   x}
+                          x:LIDENT args:(-"(" !(Util.list0)[expression] -")")? {
+                                            match args with
+                                            | None      -> Expr.Var x
+                                            | Some args -> Expr.Call (x, args)
+                                          }
                       |   c:DECIMAL                                                                         {Expr.Const c}
-                        | "[" a:!(Util.list)[expression] "]"                                                  {Expr.Array (Array.of_list a)}
+                        | "[" a:!(Util.list0)[expression] "]"                                                  {Expr.Array (Array.of_list a)}
+                        | "{" a:!(Util.list0)[expression] "}" {
+List.fold_right (fun elem acc -> Expr.Sexp ("cons", [|elem; acc|])) a (Expr.Sexp ("nil", [||]))
+                        }
                         | t:UIDENT args:(-"(" !(Util.list)[expression] -")")? {
                                             Expr.Sexp (t, match args with Some args -> Array.of_list args | None -> [||])
                                           }
@@ -697,19 +776,35 @@ module Parser =
       in  
       Util.expr (fun x -> x) ops postfix s
 
-    let rec pattern s =
+    let rec patternPrimary s =
       ostap (
         "_"                                            {Pattern.Wildcard}
       | n:DECIMAL                                      {Pattern.Const n }
       | "[" ps:!(Util.list0)[pattern] "]"              {Pattern.Array ps}
       | t:UIDENT ps:(-"(" !(Util.list)[pattern] -")")? {Pattern.Sexp (t, match ps with Some ps -> ps | None -> [])}
       | x:LIDENT p:(-"@" pattern)?                     {Pattern.Bind (x, match p with None -> Pattern.Wildcard | Some p -> p)}
-      ) s
+      | "{" ps:!(Util.list0)[pattern] "}" {
+List.fold_right (fun elem acc -> Pattern.Sexp ("cons", [elem; acc]))
+                                   ps
+                 (Pattern.Sexp ("nil", []))
+}
+      | -"(" pattern -")"
+        ) s
+    and pattern s =
+      Util.expr (fun x -> x) (Array.map
+                  (fun (assoc, list) ->
+                    assoc,           
+                    List.map (fun op -> ostap ($(op)), fun x y -> Pattern.Sexp ("cons", [x; y])) list
+                  )
+                  [|
+                    `Righta, [":"];
+                  |]) patternPrimary s
     
     let rec stmt s =
       let ostap (
         primary:
-          %"skip"                       ";"? {Stmt.Skip   }    
+          %"skip"                       ";"? {Stmt.Skip   }
+        | %"return" e:expression?       ";"? {Stmt.Return e}
         | d:LIDENT "=" s:expression     ";"? {Stmt.Assn (d, s)}
         | d:LIDENT op:binop "=" s:expression ";"?         {Stmt.Assn (d, Expr.Binop (op, Expr.Var (d), s))}
         | %"while" "(" c:expression ")" s:stmt            {Stmt.While (c, s)}
@@ -718,7 +813,7 @@ module Parser =
             Stmt.Seq (i, Stmt.While (c, Stmt.Seq (b, s)))
           }
         | %"if" s:ifPart {s}      
-        | -"{" seq -"}" -";"?
+        | "{" fs:decl b:seq "}" ";"? {match fs with [] -> b | _ -> Stmt.Scope (fs, b) }
         | %"switch" "(" s:expression ")" "{"
              brs:(%"case" pattern -"->" stmt)+ 
           "}" {Stmt.Switch (s, brs)}
@@ -732,7 +827,11 @@ module Parser =
                                          | h :: tl -> Stmt.Seq (h, fold tl)
                           in
                           fold ss
-                         }
+                         };
+        decl   : fundecl*;
+        fundecl: %"fun" f:LIDENT "(" args:!(Util.list0)[ostap (LIDENT)] ")"
+                 "{" body:stmt "}" { (f, args, body) }
+        
       )
       in
       primary s
@@ -742,7 +841,7 @@ module Parser =
         (object (self: 'self)
            inherit Matcher.t s
            inherit Util.Lexers.decimal s
-           inherit Util.Lexers.lident ["if"; "else"; "elif"; "while"; "do"; "for"; "skip"; "with"; "length"; "switch"; "case"; "let"; "in"] s
+           inherit Util.Lexers.lident ["if"; "else"; "elif"; "while"; "do"; "for"; "skip"; "with"; "length"; "switch"; "case"; "let"; "in"; "return"] s
            inherit Util.Lexers.uident [] s
            inherit Util.Lexers.skip [
                        Matcher.Skip.whitespaces " \t\n\r";

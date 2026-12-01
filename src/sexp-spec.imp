@@ -1,0 +1,6 @@
+{
+  x = Cons (3, x);
+  x = Cons (2, Cons (3, x [1]));
+  x = Cons (1, Cons (2, Cons (3, x [1] [1])));
+  x = Cons (1, Cons (2, Cons (3, x [1] [1] [1])))
+}

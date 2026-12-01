@@ -1,0 +1,10 @@
+{
+  fun length (l) {
+     switch (l) {
+       case {}  -> return 0
+       case h:t -> return 1 + length (t)
+     }
+  }
+
+  n = length (l)
+}
