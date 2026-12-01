@@ -1,0 +1,5 @@
+{
+  let [a, b, c] = z0 in
+  let S (x, y)  = z1 in
+  z2 = a+b+x+x+y
+}

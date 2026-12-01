@@ -155,6 +155,9 @@ module State =
       try Printf.printf "%s=%s\n" x (show(Value.Printable.t) @@ Value.toPrintable @@ get state x) with
       | Undefined_variable _ -> Printf.printf "%s undefined\n" x
 
+    let enterScope scope state = let [s] = scope in s::state
+    let leaveScope (_::state) = state
+    
     let diff st1 st2 =
       if List.length st1 <> List.length st2
       then invalid_arg "diff: telescopes have different depths"
@@ -476,7 +479,22 @@ module Pattern =
       | Sexp (t, []) -> string t
       | Sexp (t, ps) -> seq [string t; space; rbr @@ list @@ List.map pretty ps]
       | Bind (x, p)  -> seq [string x; string "@"; pretty p]
-    
+
+    let rec matchValue scope value = function
+    | Wildcard     -> Some scope
+    | Const n      -> (match value with Value.Int m when m = n -> Some scope | _ -> None)
+    | Array ps     -> (match value with Value.Array vs -> matchValues scope vs ps | _ -> None)
+    | Sexp (t, ps) -> (match value with Value.Sexp (t', vs) when t = t' -> matchValues scope vs ps | _ -> None)
+    | Bind (x, p)  -> matchValue (State.set scope x value) value p
+    and matchValues scope vs ps =
+      if Array.length vs <> List.length ps
+      then None
+      else List.fold_left
+             (function
+              | None       -> fun _      -> None
+              | Some scope -> fun (v, p) -> matchValue scope v p
+             )
+             (Some scope) @@ List.combine (Array.to_list vs) ps
   end
 
 module Stmt =
@@ -537,6 +555,8 @@ module Stmt =
       hovbox (
         string "case " |> (Pattern.pretty p) |> string " -> " |> pretty br
       )
+
+    exception Match_success of State.t
     
     let rec eval state =
       let open Value in
@@ -549,7 +569,20 @@ module Stmt =
          if !?(Expr.eval state c) = 0
          then state
          else eval (eval state b) w                 
-      | Do (b, c) as w -> eval state (Seq (b, While (c, b)))      
+      | Do (b, c) as w -> eval state (Seq (b, While (c, b)))
+      | Switch (s, bs) ->
+         let v = Expr.eval state s in
+         (try
+            ignore @@
+            List.fold_left
+              (fun state (p, b) ->
+                match Pattern.matchValue State.empty v p with
+                | Some scope -> raise (Match_success (State.leaveScope @@ eval (State.enterScope scope state) b))
+                | None       -> state
+              ) state bs;
+            invalid_arg (Printf.sprintf "match failure on %s" (show(Value.Printable.t) @@ Value.toPrintable v))
+          with Match_success state -> state
+         )
     
     let residualizeAfter state stmt =
       State.residualize
@@ -670,7 +703,7 @@ module Parser =
       | n:DECIMAL                                      {Pattern.Const n }
       | "[" ps:!(Util.list0)[pattern] "]"              {Pattern.Array ps}
       | t:UIDENT ps:(-"(" !(Util.list)[pattern] -")")? {Pattern.Sexp (t, match ps with Some ps -> ps | None -> [])}
-      | x:LIDENT "@" p:pattern                         {Pattern.Bind (x, p)}
+      | x:LIDENT p:(-"@" pattern)?                     {Pattern.Bind (x, match p with None -> Pattern.Wildcard | Some p -> p)}
       ) s
     
     let rec stmt s =
@@ -687,8 +720,9 @@ module Parser =
         | %"if" s:ifPart {s}      
         | -"{" seq -"}" -";"?
         | %"switch" "(" s:expression ")" "{"
-             brs:(pattern -"->" stmt)+ 
-          "}" {Stmt.Switch (s, brs)};
+             brs:(%"case" pattern -"->" stmt)+ 
+          "}" {Stmt.Switch (s, brs)}
+        | %"let" p:pattern "=" s:expression %"in" b:stmt {Stmt.Switch (s, [p, b])};
         ifPart: "(" c:expression ")" t:stmt e:elsePart? {
           Stmt.If (c, t, match e with None -> Stmt.Skip | Some s -> s)
         };
@@ -708,7 +742,7 @@ module Parser =
         (object (self: 'self)
            inherit Matcher.t s
            inherit Util.Lexers.decimal s
-           inherit Util.Lexers.lident ["if"; "else"; "elif"; "while"; "do"; "for"; "skip"; "with"; "length"; "switch"; "case"] s
+           inherit Util.Lexers.lident ["if"; "else"; "elif"; "while"; "do"; "for"; "skip"; "with"; "length"; "switch"; "case"; "let"; "in"] s
            inherit Util.Lexers.uident [] s
            inherit Util.Lexers.skip [
                        Matcher.Skip.whitespaces " \t\n\r";
