@@ -1,0 +1,14 @@
+{
+  switch (Binop (0, e [1], e [2]))
+    {
+      case Binop (0, x@_,
+        y@_) -> {
+                  z = x + y;
+                  e = Binop (0, e [1], e [2]);
+                  z = z
+        }
+    }
+      
+  e = Binop (0, e [1], e [2]);
+  z = z
+}

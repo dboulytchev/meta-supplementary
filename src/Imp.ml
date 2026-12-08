@@ -516,6 +516,56 @@ module Pattern =
               | Some scope -> fun (v, p) -> matchValue scope v p
              )
              (Some scope) @@ List.combine (Array.to_list vs) ps
+
+    type specMatch =
+    | Match    of State.t
+    | CanMatch of State.t
+    | CantMatch
+     
+    let rec spec scope value = function
+    | Wildcard -> Match scope
+    | Const n  ->
+       (match value with
+        | Value.Int k when k = n -> Match scope
+        | Value.Dyn              -> CanMatch scope
+        | _                      -> CantMatch 
+       )
+    | Array ps ->
+       (match value with
+        | Value.Array vs when Array.length vs = List.length ps ->
+           specValues scope ps vs        
+        | Value.Dyn -> CanMatch scope
+        | _         -> CantMatch
+       )
+    | Sexp (t, ps) ->
+       (match value with
+        | Value.Sexp (t', vs) when t = t' && Array.length vs = List.length ps ->
+           specValues scope ps vs
+        | Value.Dyn -> CanMatch scope
+        | _         -> CantMatch
+       )
+    | Bind (x, p)  ->
+       (match spec scope value p with
+        | Match    scope' -> Match    (State.set scope' x value)
+        | CanMatch scope' -> CanMatch (State.set scope' x value)   
+        | CantMatch       -> CantMatch
+       )
+    and specValues scope ps vs =
+      List.fold_left
+        (fun acc (p, v) ->
+          match acc with
+          | CantMatch      -> CantMatch
+          | CanMatch scope ->
+             (match spec scope v p with
+              | CantMatch         -> CantMatch
+              | CanMatch _ as res -> res
+              | Match scope'      -> CanMatch scope'
+             )
+          | Match scope -> spec scope v p
+        )
+        (Match scope)
+        (List.combine ps (Array.to_list vs))
+    
   end
 
 module Stmt =
@@ -665,6 +715,8 @@ module Stmt =
       | Skip -> stmt
       | s    -> Seq (s, stmt)
 
+    exception Matched of ((Pattern.t * t) * State.t) list
+                
     let rec spec state =
       function
       | Skip        -> (Skip, state)
@@ -708,6 +760,46 @@ module Stmt =
              state'
          ) 
       | Do (s, c) -> spec state (Seq (s, While (c, s)))
+      | Switch (s, brs) ->
+         let sv, se = Expr.spec state s in
+         let scope  = State.empty       in
+         let brs' =
+           try
+             List.fold_left
+               (fun brs' (p, b) ->
+                 match Pattern.spec scope sv p with
+                 | Pattern.Match scope' ->
+                    let b', state' = spec (State.enterScope scope' state) b in
+                    raise (Matched (((p, b'), State.leaveScope state')::brs'))
+                 | Pattern.CanMatch scope' ->
+                    let b', state' = spec (State.enterScope scope' state) b in
+                    ((p, b'), State.leaveScope state')::brs'
+                 | Pattern.CantMatch -> brs'
+               )
+               []
+               brs
+           with Matched brs' -> brs'
+         in
+         let brs'    = List.rev brs' in
+         let state'' =
+           (match brs' with
+            | []               -> invalid_arg "No residual programm due to match failure"
+            | (_, state''):: tl ->
+               List.fold_left (fun acc (_, st) -> State.join acc st) state'' tl
+           )
+         in
+         let brs' =
+           List.map
+             (fun ((p, b), state') ->
+               let diff = State.diff state' state'' in
+               (*Printf.printf "state'=%s\n" (show(State.Printable.t) @@ State.toPrintable state');
+               Printf.printf "state''=%s\n" (show(State.Printable.t) @@ State.toPrintable state'');
+               Printf.printf "diff=%s\n" (show(State.Printable.t) @@ State.toPrintable diff); *)
+               (p, residualizeAfter diff b)
+             )
+             brs'
+         in
+         Switch (se, brs'), state'' 
     and fix stmt state =
       let rec inner state =
         let state' = State.join state (snd @@ spec state stmt) in

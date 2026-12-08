@@ -1,0 +1,7 @@
+{
+  switch (e) {
+    case Binop (0, x, y) -> z = x+y;
+    case Binop (1, x, y) -> z = x-y;
+    case Const (n)       -> z = n
+  }
+}
